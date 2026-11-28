@@ -195,6 +195,52 @@ def decode_bounded(urls, workers: int = 12, timeout: float = 30.0):
     return results
 
 
+def _retest(url: str, env: dict[str, str], attempts: int, frames: int, timeout: float):
+    """同一条源连测若干次：返回 (url, 成功次数, 最快起播秒数)。"""
+    oks = []
+    for _ in range(attempts):
+        ok, secs, _w, _h, _err = verify_decode(url, env, frames, timeout)
+        if ok:
+            oks.append(secs)
+    return url, len(oks), (min(oks) if oks else 99.0)
+
+
+def stabilize(items, workers: int = 12, attempts: int = 2, frames: int = 5,
+              timeout: float = 25.0, head: int = 3):
+    """对每个频道前几条源连测：两次都过的排最前，一次过的其次，两次都失败的直接剔除。"""
+    env = _ffprobe_env()
+    urls = []
+    for _ch, ranked in items:
+        urls.extend(p.url for p in ranked[:head] if p.online)
+    urls = list(dict.fromkeys(urls))
+    stats: dict[str, tuple[int, float]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futs = [pool.submit(_retest, u, env, attempts, frames, timeout) for u in urls]
+        for i, fut in enumerate(as_completed(futs), 1):
+            u, count, secs = fut.result()
+            stats[u] = (count, secs)
+            if i % 30 == 0:
+                print(f"稳定性复测 {i}/{len(urls)}", flush=True)
+    out = []
+    dropped = 0
+    for ch, ranked in items:
+        def key(p: ProbeResult):
+            count, secs = stats.get(p.url, (-1, 99.0))
+            return (-count, secs)
+        keep = []
+        for p in ranked:
+            count, secs = stats.get(p.url, (-1, 99.0))
+            if count == 0:
+                p.online = False
+                p.error = "unstable: 连测两次都失败"
+                dropped += 1
+                continue
+            keep.append(p)
+        out.append((ch, sorted(keep, key=key)))
+    print(f"稳定性复测 {len(urls)} 条，剔除 {dropped} 条不稳定源", flush=True)
+    return out
+
+
 def redirect_map(urls, workers: int = 16) -> dict[str, str]:
     """取不跟随跳转的 HTTP 状态码：200=直连，30x=先跳转（部分播放器会失败）。"""
     def one(u: str):
@@ -339,6 +385,7 @@ def main() -> int:
 
     items = build_ranked_items(channels, probes, cfg.rank)
     if not skip_verify:
+        items = stabilize(items, workers=max(4, min(16, cfg.check.concurrency)))
         live_urls = [p.url for _ch, ranked in items for p in ranked]
         status = redirect_map(live_urls)
         items = [(ch, sorted(ranked, key=source_order(None, status, elapsed)))
