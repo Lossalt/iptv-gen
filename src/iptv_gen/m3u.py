@@ -120,9 +120,8 @@ def generate_m3u(
             stream = next((s for s in channel.streams if s.url == probe.url), None)
             if stream is None:
                 continue
+            # 只显示频道名：同名的多条源由播放器按顺序回退（快速源在前）
             display = channel.name
-            if probe.resolution_label:
-                display = f"{display}·{probe.resolution_label}"
             attrs = []
             if channel.tvg_id or stream.tvg_id:
                 attrs.append(f'tvg-id="{channel.tvg_id or stream.tvg_id}"')

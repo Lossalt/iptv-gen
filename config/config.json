@@ -33,6 +33,6 @@
     "max_latency_ms": 4000,
     "max_per_channel": 5,
     "include_dead": false,
-    "sort_by": "score"
+    "sort_by": "speed"
   }
 }
