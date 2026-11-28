@@ -203,9 +203,10 @@ def main() -> int:
         for url, (ok, width, height, _duration, err) in checks.items():
             p = probes[url]
             if ok:
-                if width and not p.width:
+                # 以实际解码到的分辨率覆盖 HLS master 的声明值，避免标题虚标清晰度
+                if width:
                     p.width = width
-                if height and not p.height:
+                if height:
                     p.height = height
                 continue
             p.online = False
