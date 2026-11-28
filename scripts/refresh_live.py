@@ -15,9 +15,11 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FutureTimeout
 from pathlib import Path
 
@@ -26,7 +28,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from iptv_gen.alias import load_alias_map  # noqa: E402
 from iptv_gen.check import probe_stream  # noqa: E402
-from iptv_gen.models import ProbeResult  # noqa: E402
+from iptv_gen.models import ProbeResult, Stream  # noqa: E402
 from iptv_gen.collect import collect  # noqa: E402
 from iptv_gen.config import AppConfig  # noqa: E402
 from iptv_gen.generate import write_outputs  # noqa: E402
@@ -54,6 +56,32 @@ VOD_HOST_MARKERS = (
 
 # 部分发行版自带的 ffprobe 缺 libOpenCL 符号，这里给出可用的库目录候选。
 FFPROBE_LIB_HINTS = ("/opt/ovms-2026.3.0/lib",)
+
+# 官方/直连 CDN：不经过转售跳转，播放器兼容性最好，排在前面。
+OFFICIAL_HOST_MARKERS = (
+    "cztv.com",
+    "hebtv.com",
+    "bestv.cn",
+    "zohi.tv",
+    "mgtv.com",
+    "hunantv.com",
+    "cctv.com",
+    "cctv.cn",
+    "wasu.cn",
+    "kankanews.com",
+    "migu.cn",
+    "cmvideo.cn",
+    "chinaunicom",
+    "chinamobile",
+    "chinatelecom",
+)
+
+# 手工确认可用、需要固定优先的源（频道名 → 地址）。同样要过解码校验，失效会被自动剔除。
+PINNED_SOURCES: dict[str, list[str]] = {
+    "湖南卫视": [
+        "http://hlsal-ldvt.qing.mgtv.com/nn_live/nn_x64/dWlwPTEyNy4wLjAuMSZ1aWQ9cWluZy1jbXMmbm5fdGltZXpvbmU9OCZjZG5leF9pZD1hbF9obHNfbGR2dCZ1dWlkPTliODY4NmU5ZTM2YzYwMmMmZT02OTE0NjA0JnY9MSZpZD1ITldTWkdTVCZzPTcwN2RiYTc2YzJjNmJmMTQ4MmUyZGYzOWU2NWM3YWFi/HNWSZGST.m3u8",
+    ],
+}
 
 
 def is_vod_url(url: str) -> bool:
@@ -121,50 +149,143 @@ def _ffprobe_env() -> dict[str, str]:
     return env
 
 
-def verify_stream(url: str, env: dict[str, str], timeout: float = 12.0):
-    """实际解码拿视频轨：返回 (ok, width, height, duration, error)。"""
+VIDEO_SIZE_RE = re.compile(r"Video: [^,]*.*?,\s*(\d{2,4})x(\d{2,4})")
+
+
+def verify_decode(url: str, env: dict[str, str], frames: int = 30, timeout: float = 30.0):
+    """实际解码若干帧：能连续出画面才算真能播。返回 (ok, 秒, 宽, 高, 错误)。"""
     cmd = [
-        "ffprobe", "-v", "error", "-rw_timeout", "8000000",
-        "-select_streams", "v:0",
-        "-show_entries", "stream=width,height:format=duration",
-        "-of", "json", "-i", url,
+        "ffmpeg", "-hide_banner", "-v", "info",
+        "-rw_timeout", "8000000",
+        "-i", url, "-frames:v", str(frames), "-f", "null", "-",
     ]
+    t0 = time.monotonic()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
-        return False, None, None, None, "ffprobe timeout"
+        return False, timeout, None, None, "decode timeout"
     except Exception as exc:  # noqa: BLE001
-        return False, None, None, None, f"ffprobe error: {exc}"
+        return False, 0.0, None, None, f"ffmpeg error: {exc}"
+    elapsed = round(time.monotonic() - t0, 2)
+    err = proc.stderr or ""
     if proc.returncode != 0:
-        return False, None, None, None, (proc.stderr or "ffprobe failed").strip()[:120]
-    try:
-        data = json.loads(proc.stdout or "{}")
-    except json.JSONDecodeError:
-        return False, None, None, None, "bad ffprobe json"
-    streams = data.get("streams") or []
-    width = next((s.get("width") for s in streams if s.get("width")), None)
-    height = next((s.get("height") for s in streams if s.get("height")), None)
-    duration = (data.get("format") or {}).get("duration")
-    if not width:
-        return False, None, None, duration, "no video stream"
-    return True, width, height, duration, None
+        lines = [ln for ln in err.strip().splitlines() if ln.strip()]
+        return False, elapsed, None, None, (lines[-1][:120] if lines else "decode failed")
+    match = VIDEO_SIZE_RE.search(err)
+    width = int(match.group(1)) if match else None
+    height = int(match.group(2)) if match else None
+    return True, elapsed, width, height, None
 
 
-def verify_bounded(urls, workers: int = 12, timeout: float = 12.0):
+def decode_bounded(urls, workers: int = 12, timeout: float = 30.0):
+    """并发跑真解码校验，返回 {url: (ok, 秒, 宽, 高, 错误)}。"""
     env = _ffprobe_env()
     results = {}
     total = len(urls)
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futs = {pool.submit(verify_stream, u, env, timeout): u for u in urls}
+        futs = {pool.submit(verify_decode, u, env, 30, timeout): u for u in urls}
         for i, fut in enumerate(as_completed(futs), 1):
             u = futs[fut]
             try:
                 results[u] = fut.result()
             except Exception as exc:  # noqa: BLE001
-                results[u] = (False, None, None, None, str(exc))
+                results[u] = (False, 0.0, None, None, str(exc))
             if i % 40 == 0:
-                print(f"校验进度 {i}/{total}", flush=True)
+                print(f"解码校验 {i}/{total}", flush=True)
     return results
+
+
+def redirect_map(urls, workers: int = 16) -> dict[str, str]:
+    """取不跟随跳转的 HTTP 状态码：200=直连，30x=先跳转（部分播放器会失败）。"""
+    def one(u: str):
+        try:
+            proc = subprocess.run(
+                ["curl", "-s", "-m", "10", "-o", "/dev/null", "-D", "-",
+                 "-A", "VLC/3.0.20 LibVLC/3.0.20", u],
+                capture_output=True, text=True, timeout=15,
+            )
+        except Exception:  # noqa: BLE001
+            return u, "ERR"
+        match = re.search(r"^HTTP/\S+\s+(\d{3})", proc.stdout, re.M)
+        return u, match.group(1) if match else "ERR"
+
+    out: dict[str, str] = {}
+    urls = list(urls)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for u, code in pool.map(one, urls):
+            out[u] = code
+    return out
+
+
+PINNED_URLS = {u for urls in PINNED_SOURCES.values() for u in urls}
+
+
+def prepend_pinned(live_path: Path) -> int:
+    """把固定源插到对应频道的第一条：播放器从第一条开始播，确保先试最可靠的源。"""
+    if not PINNED_SOURCES:
+        return 0
+    env = _ffprobe_env()
+    text = live_path.read_text(encoding="utf-8").splitlines()
+    inserted = 0
+    for name, urls in PINNED_SOURCES.items():
+        ok_urls = []
+        for url in urls:
+            if url in text:
+                ok_urls.append(url)
+                continue
+            ok, secs, _w, _h, err = verify_decode(url, env)
+            if ok:
+                print(f"固定源可用 {name}（解码 {secs}s）", flush=True)
+                ok_urls.append(url)
+            else:
+                print(f"固定源失效 {name}: {err}", flush=True)
+        if not ok_urls:
+            continue
+        for idx, line in enumerate(text):
+            if line.startswith("#EXTINF") and line.rsplit(",", 1)[-1].strip() == name:
+                block = []
+                for url in ok_urls:
+                    block.append(line)
+                    block.append(url)
+                text[idx:idx] = block
+                inserted += len(block)
+                break
+    if inserted:
+        live_path.write_text("\n".join(text) + "\n", encoding="utf-8")
+    return inserted
+
+
+def inject_pinned(channels, probes) -> int:
+    """把 PINNED_SOURCES 里的源挂到对应频道最前面（仍要过解码校验）。"""
+    by_name = {ch.name.strip(): ch for ch in channels}
+    added = 0
+    for name, urls in PINNED_SOURCES.items():
+        ch = by_name.get(name)
+        if ch is None:
+            candidates = [c.name for c in channels if name[:2] in c.name]
+            print(f"⚠️ 固定源频道「{name}」未匹配到，相近频道：{candidates}")
+            continue
+        for url in urls:
+            if any(s.url == url for s in ch.streams):
+                continue
+            ch.add_stream(Stream(url=url, name=name, group=ch.group, logo=ch.logo, source="pinned"))
+            probes.setdefault(url, ProbeResult(url=url, online=True, http_status=200, protocol="hls"))
+            added += 1
+    if added:
+        print(f"注入固定源 {added} 条")
+    return added
+
+
+def source_order(probes_ranked, status: dict[str, str], elapsed: dict[str, float]):
+    """排序键：官方直连 > 直连 > 跳转源；同类里按起播耗时。"""
+    def key(p: ProbeResult):
+        if p.url in PINNED_URLS:
+            return (-1, -1, 0.0, -(p.speed_mbps or 0.0))
+        url = p.url.lower()
+        official = 0 if any(marker in url for marker in OFFICIAL_HOST_MARKERS) else 1
+        direct = 0 if status.get(p.url) == "200" else 1
+        return (official, direct, elapsed.get(p.url, 99.0), -(p.speed_mbps or 0.0))
+    return key
 
 
 def main() -> int:
@@ -196,28 +317,40 @@ def main() -> int:
     else:
         probes = probe_bounded(wanted, cfg.check)
 
+    elapsed: dict[str, float] = {}
+    status: dict[str, str] = {}
     if not skip_verify:
         online_urls = [u for u, p in probes.items() if p.online]
-        checks = verify_bounded(online_urls)
+        checks = decode_bounded(online_urls, workers=max(4, min(16, cfg.check.concurrency)), timeout=30.0)
         dropped = 0
-        for url, (ok, width, height, _duration, err) in checks.items():
+        for url, (ok, secs, width, height, err) in checks.items():
             p = probes[url]
             if ok:
-                # 以实际解码到的分辨率覆盖 HLS master 的声明值，避免标题虚标清晰度
+                elapsed[url] = secs
                 if width:
                     p.width = width
                 if height:
                     p.height = height
                 continue
             p.online = False
-            p.error = f"verify: {err}" if err else "verify failed"
+            p.error = f"decode: {err}" if err else "decode failed"
             dropped += 1
-        print(f"ffprobe 校验 {len(checks)} 条，剔除 {dropped} 条")
+        print(f"真解码校验 {len(checks)} 条，剔除 {dropped} 条")
 
     items = build_ranked_items(channels, probes, cfg.rank)
+    if not skip_verify:
+        live_urls = [p.url for _ch, ranked in items for p in ranked]
+        status = redirect_map(live_urls)
+        items = [(ch, sorted(ranked, key=source_order(None, status, elapsed)))
+                 for ch, ranked in items]
+        direct = sum(1 for code in status.values() if code == "200")
+        print(f"播放地址直连 {direct} 条 / 需跳转 {len(status) - direct} 条")
     paths = write_outputs(cfg, items, probes)
     live = ROOT / "live.m3u"
     shutil.copyfile(paths["m3u"], live)
+    pinned_added = prepend_pinned(live)
+    if pinned_added:
+        print(f"已在 live.m3u 插入固定源 {pinned_added} 行", flush=True)
     online = sum(1 for p in probes.values() if p.online)
     with_live = sum(1 for _, ranked in items if any(p.online for p in ranked))
     print(f"探测 {len(probes)} 条 → 在线 {online}；{len(items)} 个频道中有可用源 {with_live}")
