@@ -39,10 +39,47 @@ python -m iptv_gen -c config/config.json --limit 50 run
 
 若安装了 [ffmpeg](https://ffmpeg.org/)（`ffprobe` 在 PATH 中），清晰度识别会更准；没有也能跑，会尽量从 HLS `#EXT-X-STREAM-INF RESOLUTION=` 推断。
 
+## 订阅地址（`live.m3u`）
+
+仓库根目录的 [`live.m3u`](live.m3u) 是最近一次本机网络检测后的成品播放列表（默认模板：央视 CCTV1–17 含 CCTV5+、主要卫视、湖南地方台，每频道最多 5 条最优源）。播放器（飞牛 TV / TVBox / Kodi 等）里按 M3U 订阅添加即可：
+
+| 方式 | 地址 | 说明 |
+|------|------|------|
+| GitHub Raw | `https://raw.githubusercontent.com/Lossalt/iptv-gen/master/live.m3u` | 实时，CDN 缓存约 5 分钟 |
+| jsDelivr 镜像 | `https://cdn.jsdelivr.net/gh/Lossalt/iptv-gen@master/live.m3u` | 国内通常更快，master 分支缓存约 12 小时；急用时在末尾加 `?v=日期` 破缓存 |
+
+刷新流程（在本机网络里跑，检测结果才代表你家的线路质量）：
+
+```bash
+python3 scripts/refresh_live.py                 # 采集 → 探测 → ffprobe 校验 → 覆盖仓库根 live.m3u
+python3 scripts/refresh_live.py --from-report   # 复用 output/check-report.json，跳过联网探测，只重排/重校验
+python3 scripts/refresh_live.py --no-verify     # 跳过 ffprobe 深度校验（更快，但可能混入非直播源）
+git add live.m3u && git commit -m "chore: refresh live.m3u" && git push
+```
+
+脚本做了两件过滤：① 排除短视频/点播 CDN（快手 `kwimgs.com`、抖音、B 站、优酷、爱奇艺等），这类地址 HTTP 探测同样返回 200，但内容不是直播；② 用 `ffprobe` 实际解码确认能取到视频轨，标题里因此会带 `·1080P` / `·720P` 之类的清晰度后缀，同一频道多条源按清晰度区分。
+
+湖南地方台（湖南经视 / 湖南都市 / 湖南娱乐 / 金鹰纪实 / 金鹰卡通）目前上游公开源基本失效（`freetv.fun` 拒连、移动组播地址本机不可达），有可用源时会自动出现在「湖南」分组里。
+
+不想手动跑的话，把它放进 crontab 每天凌晨执行即可（例如 `30 3 * * *`），播放器订阅地址不变、内容自动更新。
+
 ## 目录
 
 ```
 iptv-gen/
+├── config/config.json      # 超时、并发、排序权重、阈值
+├── config/alias.txt        # 频道别名（同台多写法合并）
+├── config/template.txt     # 导出模板（频道清单 + 顺序 + 分组）
+├── sources/remote.txt      # 远程 M3U 订阅（一行一个）
+├── sources/local/          # 自编 / 本地 M3U、天马 txt
+├── examples/               # 示例播放列表
+├── scripts/refresh_live.py # 只探测模板频道并刷新仓库根 live.m3u
+├── src/iptv_gen/           # 核心代码
+├── output/                 # 生成结果与检测报告（git 忽略）
+├── live.m3u                # 最近一次检测后的成品订阅文件
+└── tests/                  # 单元测试
+```
+
 ├── config/config.json      # 超时、并发、排序权重、阈值
 ├── config/alias.txt        # 频道别名（同台多写法合并）
 ├── config/template.txt     # 导出模板（频道清单 + 顺序 + 分组）

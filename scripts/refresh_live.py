@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""刷新播放列表：只对模板频道候选流做探测，结果复制为仓库根 live.m3u。
+
+用法（在仓库根目录）：
+    python3 scripts/refresh_live.py            # 全量：采集 → 探测 → 校验 → 出片
+    python3 scripts/refresh_live.py --from-report   # 复用 output/check-report.json，跳过联网探测
+    python3 scripts/refresh_live.py --no-verify     # 跳过 ffprobe 深度校验
+
+比 `python3 -m iptv_gen run` 快得多：采集到的全量流只做模板匹配，
+不探测无关频道；适合每天/每周定时刷新订阅文件。
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FutureTimeout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from iptv_gen.alias import load_alias_map  # noqa: E402
+from iptv_gen.check import probe_stream  # noqa: E402
+from iptv_gen.models import ProbeResult  # noqa: E402
+from iptv_gen.collect import collect  # noqa: E402
+from iptv_gen.config import AppConfig  # noqa: E402
+from iptv_gen.generate import write_outputs  # noqa: E402
+from iptv_gen.normalize import group_channels, sort_channels  # noqa: E402
+from iptv_gen.rank import build_ranked_items  # noqa: E402
+from iptv_gen.template import apply_template, load_template  # noqa: E402
+
+# 短视频 / 点播 CDN：HTTP 探测也会返回 200，但内容不是直播频道，必须排掉。
+VOD_HOST_MARKERS = (
+    "kwimgs.com",
+    "kuaishou",
+    "douyinvod",
+    "douyin",
+    "ixigua",
+    "hdslb.com",
+    "bilivideo",
+    "youku",
+    "iqiyi",
+    "v.qq.com",
+    "v.mgtv.com",
+    "yximgs.com",
+    "tiktokcdn",
+    "snssdk",
+)
+
+# 部分发行版自带的 ffprobe 缺 libOpenCL 符号，这里给出可用的库目录候选。
+FFPROBE_LIB_HINTS = ("/opt/ovms-2026.3.0/lib",)
+
+
+def is_vod_url(url: str) -> bool:
+    low = url.lower()
+    return any(marker in low for marker in VOD_HOST_MARKERS)
+
+
+def probe_bounded(streams, cfg, chunk: int = 120, chunk_timeout: float = 90.0):
+    """分块探测并给整块设总时限；超时的流直接判死，避免个别慢速源拖住整轮。"""
+    results: dict[str, ProbeResult] = {}
+    total = len(streams)
+    for start in range(0, total, chunk):
+        part = streams[start:start + chunk]
+        pool = ThreadPoolExecutor(max_workers=max(1, cfg.concurrency))
+        futs = {pool.submit(probe_stream, s, cfg): s for s in part}
+        try:
+            for fut in as_completed(futs, timeout=chunk_timeout):
+                s = futs[fut]
+                try:
+                    results[s.url] = fut.result()
+                except Exception as e:  # noqa: BLE001
+                    results[s.url] = ProbeResult(url=s.url, online=False, error=str(e))
+        except FutureTimeout:
+            for fut, s in futs.items():
+                if s.url not in results:
+                    results[s.url] = ProbeResult(url=s.url, online=False, error="probe timeout")
+            logging.warning("本块超时，跳过剩余 %d 条", sum(1 for s in part if s.url not in results))
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        online = sum(1 for r in results.values() if r.online)
+        print(f"探测进度 {min(start + chunk, total)}/{total}，可用 {online}", flush=True)
+    return results
+
+
+def load_probes_from_report(path: Path) -> dict[str, ProbeResult]:
+    """把上一轮 check-report.json 的探测结果读回来，避免重复联网探测。"""
+    if not path.exists():
+        raise SystemExit(f"找不到报告：{path}，去掉 --from-report 重新探测")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    fields = {f.name for f in dataclasses.fields(ProbeResult)}
+    probes: dict[str, ProbeResult] = {}
+    for row in data.get("streams", []):
+        kwargs = {k: v for k, v in row.items() if k in fields}
+        if "url" not in kwargs:
+            continue
+        pr = ProbeResult(**kwargs)
+        probes[pr.url] = pr
+    return probes
+
+
+def _ffprobe_env() -> dict[str, str]:
+    """ffprobe 能跑就直接用；跑不起来时依次试候选库目录。"""
+    env = dict(os.environ)
+    if shutil.which("ffprobe") is None:
+        return env
+    try:
+        if subprocess.run(["ffprobe", "-version"], capture_output=True, timeout=10, env=env).returncode == 0:
+            return env
+    except Exception:  # noqa: BLE001
+        pass
+    for hint in FFPROBE_LIB_HINTS:
+        if Path(hint, "libOpenCL.so.1").exists():
+            env["LD_LIBRARY_PATH"] = hint
+            break
+    return env
+
+
+def verify_stream(url: str, env: dict[str, str], timeout: float = 12.0):
+    """实际解码拿视频轨：返回 (ok, width, height, duration, error)。"""
+    cmd = [
+        "ffprobe", "-v", "error", "-rw_timeout", "8000000",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height:format=duration",
+        "-of", "json", "-i", url,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return False, None, None, None, "ffprobe timeout"
+    except Exception as exc:  # noqa: BLE001
+        return False, None, None, None, f"ffprobe error: {exc}"
+    if proc.returncode != 0:
+        return False, None, None, None, (proc.stderr or "ffprobe failed").strip()[:120]
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return False, None, None, None, "bad ffprobe json"
+    streams = data.get("streams") or []
+    width = next((s.get("width") for s in streams if s.get("width")), None)
+    height = next((s.get("height") for s in streams if s.get("height")), None)
+    duration = (data.get("format") or {}).get("duration")
+    if not width:
+        return False, None, None, duration, "no video stream"
+    return True, width, height, duration, None
+
+
+def verify_bounded(urls, workers: int = 12, timeout: float = 12.0):
+    env = _ffprobe_env()
+    results = {}
+    total = len(urls)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futs = {pool.submit(verify_stream, u, env, timeout): u for u in urls}
+        for i, fut in enumerate(as_completed(futs), 1):
+            u = futs[fut]
+            try:
+                results[u] = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                results[u] = (False, None, None, None, str(exc))
+            if i % 40 == 0:
+                print(f"校验进度 {i}/{total}", flush=True)
+    return results
+
+
+def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    from_report = "--from-report" in sys.argv
+    skip_verify = "--no-verify" in sys.argv
+
+    cfg = AppConfig.load(ROOT / "config" / "config.json")
+    streams = collect(cfg)
+    alias_map = load_alias_map(cfg.alias_file if cfg.open_alias else None)
+    template = load_template(cfg.template_file if cfg.open_template else None)
+    channels = sort_channels(group_channels(streams, alias_map=alias_map))
+    channels = apply_template(channels, template, alias_map)
+    wanted = [s for ch in channels for s in ch.streams]
+    vod = [s for s in wanted if is_vod_url(s.url)]
+    if vod:
+        wanted = [s for s in wanted if not is_vod_url(s.url)]
+        print(f"排除点播/短视频 CDN 流 {len(vod)} 条")
+    print(f"候选频道 {len(channels)} 个，待探测流 {len(wanted)} 条")
+
+    if from_report:
+        cached = load_probes_from_report(cfg.output_dir / cfg.output_report)
+        probes = {s.url: cached[s.url] for s in wanted if s.url in cached}
+        print(f"复用探测结果 {len(probes)} 条（其余 {len(wanted) - len(probes)} 条未探测，不参与）")
+    else:
+        probes = probe_bounded(wanted, cfg.check)
+
+    if not skip_verify:
+        online_urls = [u for u, p in probes.items() if p.online]
+        checks = verify_bounded(online_urls)
+        dropped = 0
+        for url, (ok, width, height, _duration, err) in checks.items():
+            p = probes[url]
+            if ok:
+                if width and not p.width:
+                    p.width = width
+                if height and not p.height:
+                    p.height = height
+                continue
+            p.online = False
+            p.error = f"verify: {err}" if err else "verify failed"
+            dropped += 1
+        print(f"ffprobe 校验 {len(checks)} 条，剔除 {dropped} 条")
+
+    items = build_ranked_items(channels, probes, cfg.rank)
+    paths = write_outputs(cfg, items, probes)
+    live = ROOT / "live.m3u"
+    shutil.copyfile(paths["m3u"], live)
+    online = sum(1 for p in probes.values() if p.online)
+    with_live = sum(1 for _, ranked in items if any(p.online for p in ranked))
+    print(f"探测 {len(probes)} 条 → 在线 {online}；{len(items)} 个频道中有可用源 {with_live}")
+    print(f"已写入 {live}")
+    sys.stdout.flush()
+    logging.shutdown()
+    # 个别探测线程可能仍卡在死链 socket 上；直接退出，不等待线程回收
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

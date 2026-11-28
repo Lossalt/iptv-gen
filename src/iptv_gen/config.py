@@ -12,6 +12,7 @@ class CheckConfig:
     connect_timeout_sec: float = 3.0
     concurrency: int = 32
     download_bytes: int = 256 * 1024  # 测速采样字节数
+    speed_sample_seconds: float = 5.0  # 测速采样最长耗时（秒）
     enable_ffprobe: bool = True
     ffprobe_timeout_sec: float = 6.0
     user_agent: str = (

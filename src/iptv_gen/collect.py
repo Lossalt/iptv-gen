@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import http.client
 import logging
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -44,7 +46,10 @@ def load_local_streams(cfg: AppConfig) -> list[Stream]:
     return streams
 
 
-def fetch_url_text(url: str, timeout: float, user_agent: str) -> str:
+def fetch_url_text(
+    url: str, timeout: float, user_agent: str, retries: int = 3
+) -> str:
+    """下载订阅文本，带重试；读取中断时保留已下载的大部分内容。"""
     req = urllib.request.Request(
         url,
         headers={
@@ -53,9 +58,73 @@ def fetch_url_text(url: str, timeout: float, user_agent: str) -> str:
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        charset = resp.headers.get_content_charset() or "utf-8"
-        return resp.read().decode(charset, errors="replace")
+    last_error: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                charset = resp.headers.get_content_charset() or "utf-8"
+                raw = _read_with_deadline(resp, timeout)
+                if not raw:
+                    raise urllib.error.URLError("empty body")
+                expected = resp.headers.get("Content-Length")
+                if expected and expected.isdigit() and len(raw) < int(expected) * 0.5:
+                    log.warning(
+                        "%s 只下载到 %d/%s 字节，内容可能不完整",
+                        url, len(raw), expected,
+                    )
+                return raw.decode(charset, errors="replace")
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+        ) as e:
+            last_error = e
+            if attempt < retries:
+                log.warning("第 %d 次拉取失败 %s: %s，重试…", attempt, url, e)
+                time.sleep(attempt)
+    assert last_error is not None
+    raise last_error
+
+
+def _sock_of(resp):
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    return getattr(raw, "_sock", None)
+
+
+def _read_with_deadline(resp, timeout: float) -> bytes:
+    """分块读取并限制总时长，避免 CDN 慢速滴灌把一次拉取拖成十几分钟。"""
+    budget = max(timeout, 8.0) * 3
+    deadline = time.monotonic() + budget
+    reader = getattr(resp, "read1", None) or resp.read
+    sock = _sock_of(resp)
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        remain = deadline - time.monotonic()
+        if remain <= 0.05:
+            log.warning("下载超过 %.0fs，使用已读取的 %d 字节", budget, size)
+            break
+        if sock is not None:
+            try:
+                sock.settimeout(remain)
+            except OSError:
+                sock = None
+        try:
+            chunk = reader(65536)
+        except http.client.IncompleteRead as e:
+            chunks.append(e.partial)
+            log.warning("连接提前关闭，已读取 %d 字节", size + len(e.partial))
+            break
+        except (TimeoutError, OSError) as e:
+            log.warning("下载中断（%s），使用已读取的 %d 字节", e, size)
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
 
 
 def collect(cfg: AppConfig) -> list[Stream]:
@@ -70,7 +139,13 @@ def collect(cfg: AppConfig) -> list[Stream]:
             items = parse_m3u_text(text, source=url)
             log.info("远程 %s → %d 条", url, len(items))
             return items
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ValueError,
+            OSError,
+            http.client.HTTPException,
+        ) as e:
             log.warning("远程源失败 %s: %s", url, e)
             return []
 

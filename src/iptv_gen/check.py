@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import socket
 import shutil
 import subprocess
 import time
@@ -115,6 +116,43 @@ def _ffprobe(url: str, cfg: CheckConfig, headers: dict[str, str] | None, result:
         return
 
 
+def _sock_of(resp):
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    return getattr(raw, "_sock", None)
+
+
+def _read_sample(resp, nbytes: int, budget: float) -> bytes:
+    """限时采样下载：防止慢速流把一次探测拖到分钟级。
+
+    用 read1 只取「已到达」的数据，并把 socket 超时动态收紧到剩余预算，
+    避免服务端慢速滴灌时单次 read() 无限期阻塞。
+    """
+    deadline = time.monotonic() + budget
+    reader = getattr(resp, "read1", None) or resp.read
+    sock = _sock_of(resp)
+    chunks: list[bytes] = []
+    size = 0
+    while size < nbytes:
+        remain = deadline - time.monotonic()
+        if remain <= 0.05:
+            break
+        if sock is not None:
+            try:
+                sock.settimeout(remain)
+            except OSError:
+                sock = None
+        try:
+            chunk = reader(min(65536, nbytes - size))
+        except (TimeoutError, OSError):
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
+
+
 def probe_stream(stream: Stream, cfg: CheckConfig) -> ProbeResult:
     """检测单条流：连通性、延迟、采样速率、清晰度。"""
     result = ProbeResult(url=stream.url, protocol=_detect_protocol(stream.url))
@@ -133,7 +171,7 @@ def probe_stream(stream: Stream, cfg: CheckConfig) -> ProbeResult:
             result.latency_ms = (time.perf_counter() - start) * 1000.0
             # 采样读取，估算吞吐
             sample_start = time.perf_counter()
-            data = resp.read(cfg.download_bytes)
+            data = _read_sample(resp, cfg.download_bytes, cfg.speed_sample_seconds)
             elapsed = max(time.perf_counter() - sample_start, 1e-3)
             result.speed_mbps = (len(data) * 8) / elapsed / 1_000_000.0
 
